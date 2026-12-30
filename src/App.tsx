@@ -7,12 +7,12 @@ import { FaceMatchResult } from './types';
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
 
   const [ready, setReady] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
 
   const [imageSrc, setImageSrc] = useState<string | null>(null);
+  const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
   const [faces, setFaces] = useState<FaceMatchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [analyzing, setAnalyzing] = useState(false);
@@ -27,6 +27,7 @@ export default function App() {
 
   const analyzeSrc = useCallback(async (src: string) => {
     setImageSrc(src);
+    setLoadedImg(null);
     setFaces([]);
     setSelectedIndex(0);
     setStatusError(null);
@@ -35,7 +36,7 @@ export default function App() {
       await ensureModelsLoaded();
       setReady(true);
       const img = await loadImageElement(src);
-      imgRef.current = img;
+      setLoadedImg(img);
       const detected = await detectFacesInImage(img);
       if (detected.length === 0) {
         setStatusError('未检测到清晰正脸，请更换照片');
@@ -81,18 +82,17 @@ export default function App() {
   // Draw uploaded image and clickable multi-face boxes when >1 face is found
   useEffect(() => {
     const canvas = canvasRef.current;
-    const img = imgRef.current;
-    if (!canvas || !img || !imageSrc) return;
+    if (!canvas || !loadedImg || !imageSrc) return;
 
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
+    const w = loadedImg.naturalWidth || loadedImg.width;
+    const h = loadedImg.naturalHeight || loadedImg.height;
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
+    ctx.drawImage(loadedImg, 0, 0, w, h);
 
     if (faces.length > 1) {
       const ls = Math.max(1.5, Math.min(w, h) / 320);
@@ -106,13 +106,13 @@ export default function App() {
         ctx.restore();
       });
     }
-  }, [imageSrc, faces, selectedIndex]);
+  }, [imageSrc, loadedImg, faces, selectedIndex]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (faces.length <= 1 || !canvasRef.current || !imgRef.current) return;
+    if (faces.length <= 1 || !canvasRef.current || !loadedImg) return;
     const rect = canvasRef.current.getBoundingClientRect();
-    const w = imgRef.current.naturalWidth || imgRef.current.width;
-    const h = imgRef.current.naturalHeight || imgRef.current.height;
+    const w = loadedImg.naturalWidth || loadedImg.width;
+    const h = loadedImg.naturalHeight || loadedImg.height;
     const cx = ((e.clientX - rect.left) / rect.width) * w;
     const cy = ((e.clientY - rect.top) / rect.height) * h;
     const hit = faces.findIndex(
@@ -219,7 +219,9 @@ export default function App() {
         <section className="result-card" aria-live="polite">
           <div className="result-row">
             <span className="result-label">相似度</span>
-            <strong className="result-value">{activeFace.similarity.toFixed(1)}%</strong>
+            <strong className="result-value">
+              {activeFace.similarity >= 99.95 ? '100%' : `${activeFace.similarity.toFixed(1)}%`}
+            </strong>
           </div>
           <div className="meter-track">
             <div

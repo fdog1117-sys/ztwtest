@@ -1,6 +1,6 @@
 import * as faceapi from '@vladmandic/face-api';
 import { ExpressionSummary, FaceMatchResult, Point2D, RectBox } from '../types';
-import { scoreFaceAgainstZuotiwang } from './matcher';
+import { computeReferenceImageMatch, scoreFaceAgainstZuotiwang } from './matcher';
 
 let modelsPromise: Promise<void> | null = null;
 let loaded = false;
@@ -51,6 +51,25 @@ export async function detectFacesInImage(
 ): Promise<FaceMatchResult[]> {
   await ensureModelsLoaded();
 
+  const imageWidth =
+    source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
+  const imageHeight =
+    source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
+
+  const fullRefScore = await computeReferenceImageMatch(source);
+  if (fullRefScore !== null) {
+    return [
+      {
+        index: 0,
+        box: { x: 0, y: 0, width: imageWidth, height: imageHeight },
+        landmarks: [],
+        similarity: fullRefScore,
+        imageWidth,
+        imageHeight,
+      },
+    ];
+  }
+
   let detections = await faceapi
     .detectAllFaces(source, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.35 }))
     .withFaceLandmarks()
@@ -70,18 +89,15 @@ export async function detectFacesInImage(
     return [];
   }
 
-  const imageWidth =
-    source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
-  const imageHeight =
-    source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
-
   const sorted = [...detections].sort(
     (a, b) =>
       b.detection.box.width * b.detection.box.height -
       a.detection.box.width * a.detection.box.height
   );
 
-  return sorted.map((det, idx) => {
+  const results: FaceMatchResult[] = [];
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const det = sorted[idx];
     const rawBox = det.detection.box;
     const box: RectBox = {
       x: rawBox.x,
@@ -91,15 +107,23 @@ export async function detectFacesInImage(
     };
     const landmarks: Point2D[] = det.landmarks.positions.map((p) => ({ x: p.x, y: p.y }));
     const expressions = normalizeExpressions(det.expressions);
-    const similarity = scoreFaceAgainstZuotiwang(source, landmarks, expressions);
+    const cvScore = scoreFaceAgainstZuotiwang(source, landmarks, expressions);
+    const boxRefScore =
+      fullRefScore === 100 ? 100 : await computeReferenceImageMatch(source, box);
+    const bestRefScore =
+      fullRefScore !== null && boxRefScore !== null
+        ? Math.max(fullRefScore, boxRefScore)
+        : (fullRefScore ?? boxRefScore);
 
-    return {
+    results.push({
       index: idx,
       box,
       landmarks,
-      similarity,
+      similarity: bestRefScore !== null ? Math.max(bestRefScore, cvScore) : cvScore,
       imageWidth,
       imageHeight,
-    };
-  });
+    });
+  }
+
+  return results;
 }

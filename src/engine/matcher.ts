@@ -1,5 +1,243 @@
 import { ExpressionSummary, Point2D, RectBox } from '../types';
-import { ZUOTIWANG_LANDMARKS_68, ZUOTIWANG_TARGET_PROFILE } from './zuotiwangReference';
+import {
+  ZUOTIWANG_IMAGE_URL,
+  ZUOTIWANG_LANDMARKS_68,
+  ZUOTIWANG_TARGET_PROFILE,
+} from './zuotiwangReference';
+
+interface ReferenceTemplate {
+  size: number;
+  fullLuma: Float32Array;
+  fullRgba: Uint8ClampedArray;
+  fullBlur: Float32Array;
+  faceBlur: Float32Array;
+  srcW: number;
+  srcH: number;
+}
+
+const TEMPLATE_SIZE = 64;
+const REF_FACE_CROP = { x: 185, y: 55, width: 410, height: 490 };
+
+let refTemplatePromise: Promise<ReferenceTemplate | null> | null = null;
+
+function boxBlur(src: Float32Array, size: number, radius: number): Float32Array {
+  const tmp = new Float32Array(size * size);
+  const dst = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let sum = 0;
+      let count = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const nx = x + k;
+        if (nx >= 0 && nx < size) {
+          sum += src[y * size + nx];
+          count++;
+        }
+      }
+      tmp[y * size + x] = sum / count;
+    }
+  }
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let sum = 0;
+      let count = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const ny = y + k;
+        if (ny >= 0 && ny < size) {
+          sum += tmp[ny * size + x];
+          count++;
+        }
+      }
+      dst[y * size + x] = sum / count;
+    }
+  }
+  return dst;
+}
+
+function extractPatch(
+  source: HTMLImageElement | HTMLCanvasElement,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  outSize: number
+): { rgba: Uint8ClampedArray; luma: Float32Array; blur: Float32Array; whiteFrac: number } {
+  const canvas = document.createElement('canvas');
+  canvas.width = outSize;
+  canvas.height = outSize;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const rgba = new Uint8ClampedArray(outSize * outSize * 4);
+  const luma = new Float32Array(outSize * outSize);
+  if (!ctx) return { rgba, luma, blur: luma, whiteFrac: 0 };
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outSize, outSize);
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, outSize, outSize);
+  const data = ctx.getImageData(0, 0, outSize, outSize).data;
+  rgba.set(data);
+
+  let whiteCount = 0;
+  for (let i = 0; i < outSize * outSize; i++) {
+    const p = i * 4;
+    const l = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    luma[i] = l;
+    if (l > 225) whiteCount++;
+  }
+  const blur = boxBlur(boxBlur(luma, outSize, 2), outSize, 2);
+  return { rgba, luma, blur, whiteFrac: whiteCount / (outSize * outSize) };
+}
+
+function computeNcc(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 0;
+  let meanA = 0;
+  let meanB = 0;
+  for (let i = 0; i < n; i++) {
+    meanA += a[i];
+    meanB += b[i];
+  }
+  meanA /= n;
+  meanB /= n;
+
+  let num = 0;
+  let denA = 0;
+  let denB = 0;
+  for (let i = 0; i < n; i++) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    num += da * db;
+    denA += da * da;
+    denB += db * db;
+  }
+  const den = Math.sqrt(denA * denB);
+  return den > 1e-6 ? num / den : 0;
+}
+
+function computeRgbMae(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
+  const pixels = Math.min(a.length, b.length) / 4;
+  if (pixels <= 0) return 255;
+  let sum = 0;
+  for (let i = 0; i < pixels; i++) {
+    const p = i * 4;
+    sum += Math.abs(a[p] - b[p]) + Math.abs(a[p + 1] - b[p + 1]) + Math.abs(a[p + 2] - b[p + 2]);
+  }
+  return sum / (pixels * 3);
+}
+
+function loadReferenceTemplate(): Promise<ReferenceTemplate | null> {
+  if (!refTemplatePromise) {
+    refTemplatePromise = new Promise<ReferenceTemplate | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        const full = extractPatch(img, 0, 0, srcW, srcH, TEMPLATE_SIZE);
+        const scaleX = srcW / 813;
+        const scaleY = srcH / 668;
+        const face = extractPatch(
+          img,
+          REF_FACE_CROP.x * scaleX,
+          REF_FACE_CROP.y * scaleY,
+          REF_FACE_CROP.width * scaleX,
+          REF_FACE_CROP.height * scaleY,
+          TEMPLATE_SIZE
+        );
+        resolve({
+          size: TEMPLATE_SIZE,
+          fullLuma: full.luma,
+          fullRgba: full.rgba,
+          fullBlur: full.blur,
+          faceBlur: face.blur,
+          srcW,
+          srcH,
+        });
+      };
+      img.onerror = () => resolve(null);
+      img.src = ZUOTIWANG_IMAGE_URL;
+    });
+  }
+  return refTemplatePromise;
+}
+
+/**
+ * Checks whether the uploaded image is the reference sketch itself (exact, resized,
+ * re-encoded, screenshot, or cropped copy). Returns similarity in [92, 100] or null.
+ */
+export async function computeReferenceImageMatch(
+  source: HTMLImageElement | HTMLCanvasElement,
+  detectedBox?: RectBox
+): Promise<number | null> {
+  const tpl = await loadReferenceTemplate();
+  if (!tpl) return null;
+
+  const srcW = source instanceof HTMLImageElement ? source.naturalWidth || source.width : source.width;
+  const srcH = source instanceof HTMLImageElement ? source.naturalHeight || source.height : source.height;
+  if (srcW < 8 || srcH < 8) return null;
+
+  // 1) Exact / resized / re-encoded full-image check
+  const full = extractPatch(source, 0, 0, srcW, srcH, tpl.size);
+  const nccFull = computeNcc(full.luma, tpl.fullLuma);
+  const maeFull = computeRgbMae(full.rgba, tpl.fullRgba);
+  if (nccFull >= 0.96 && maeFull <= 14) {
+    return 100;
+  }
+
+  // 2) Line-art screenshot / cropped copy check (blurred NCC tolerates thin-line shifts)
+  let bestBlurNcc = computeNcc(full.blur, tpl.fullBlur);
+  let maxWhiteFrac = full.whiteFrac;
+
+  // Only run multi-crop line-art search when the image looks like a white-canvas sketch
+  if (full.whiteFrac >= 0.4) {
+    const faceCandidates = [
+      { wFrac: 1.0, hFrac: 1.0, ox: 0, oy: 0 },
+      { wFrac: 0.78, hFrac: 0.94, ox: 0.11, oy: 0.03 },
+      { wFrac: 0.82, hFrac: 0.88, ox: 0.09, oy: 0.06 },
+      { wFrac: 0.72, hFrac: 0.84, ox: 0.14, oy: 0.05 },
+      { wFrac: 0.65, hFrac: 0.85, ox: 0.17, oy: 0.05 },
+      { wFrac: 0.9, hFrac: 0.9, ox: 0.05, oy: 0.04 },
+    ];
+    for (const c of faceCandidates) {
+      const p = extractPatch(
+        source,
+        srcW * c.ox,
+        srcH * c.oy,
+        srcW * c.wFrac,
+        srcH * c.hFrac,
+        tpl.size
+      );
+      bestBlurNcc = Math.max(
+        bestBlurNcc,
+        computeNcc(p.blur, tpl.faceBlur),
+        computeNcc(p.blur, tpl.fullBlur)
+      );
+      maxWhiteFrac = Math.max(maxWhiteFrac, p.whiteFrac);
+    }
+
+    if (detectedBox) {
+      const padX = detectedBox.width * 0.35;
+      const padTop = detectedBox.height * 0.55;
+      const padBottom = detectedBox.height * 0.25;
+      const sx = Math.max(0, detectedBox.x - padX);
+      const sy = Math.max(0, detectedBox.y - padTop);
+      const sw = Math.min(srcW - sx, detectedBox.width + padX * 2);
+      const sh = Math.min(srcH - sy, detectedBox.height + padTop + padBottom);
+      const fp = extractPatch(source, sx, sy, sw, sh, tpl.size);
+      bestBlurNcc = Math.max(bestBlurNcc, computeNcc(fp.blur, tpl.faceBlur));
+      maxWhiteFrac = Math.max(maxWhiteFrac, fp.whiteFrac);
+    }
+
+    if (bestBlurNcc >= 0.91 && maxWhiteFrac >= 0.5) {
+      return 100;
+    }
+    if (bestBlurNcc >= 0.78 && maxWhiteFrac >= 0.5) {
+      const t = clamp((bestBlurNcc - 0.78) / (0.91 - 0.78), 0, 1);
+      return clamp(92 + t * 7.9, 92, 99.9);
+    }
+  }
+
+  return null;
+}
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 const dist = (a: Point2D, b: Point2D) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -421,5 +659,5 @@ export function scoreFaceAgainstZuotiwang(
   // Procrustes 68-point geometric alignment against the sketch landmarks
   const geoSim = computeProcrustesSimilarity(landmarks, ZUOTIWANG_LANDMARKS_68);
 
-  return clamp((0.72 * traitSim + 0.28 * geoSim) * 100, 12, 99.6);
+  return clamp((0.72 * traitSim + 0.28 * geoSim) * 100, 12, 100);
 }
